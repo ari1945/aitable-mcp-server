@@ -110,6 +110,15 @@ export class AitableService {
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null) continue;
 
+      if (key === "sort" && Array.isArray(value)) {
+        // The records API expects bracket notation (sort[0][field]=...&sort[0][order]=...), not JSON.
+        value.forEach((s: { field: string; order: string }, i: number) => {
+          queryParams.push(`${encodeURIComponent(`sort[${i}][field]`)}=${encodeURIComponent(s.field)}`);
+          queryParams.push(`${encodeURIComponent(`sort[${i}][order]`)}=${encodeURIComponent(s.order)}`);
+        });
+        continue;
+      }
+
       if (Array.isArray(value)) {
         if (value.length > 0) {
           const arrayStr = JSON.stringify(value);
