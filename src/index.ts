@@ -20,9 +20,9 @@ import type {
 // Create an MCP server
 const server = new McpServer({
   name: "AITable MCP Server",
-  version: "1.0.0"
+  version: "1.1.0"
 }, {
-  instructions: "This server provides access to AITable functionalities, allowing you to interact with workspaces, nodes, and records. Use the available tools to list spaces, search nodes, list records, get fields schema, create records, and upload attachments.",
+  instructions: "This server reads and writes AITable.ai data. Typical flow: list_spaces -> search_nodes (node_type \"Datasheet\") -> get_fields_schema -> list_records / create_records / update_records. Field values are keyed by field name. Always read a record's recordId from list_records before updating or deleting it, and confirm with the user before delete_records.",
 });
 
 const apitableApiKey = process.env.AITABLE_API_KEY ?? '';
@@ -40,6 +40,12 @@ const formatToolResponse = (data: unknown, isError = false): CallToolResult => {
     isError,
   };
 };
+
+const errorResponse = (error: unknown): CallToolResult =>
+  formatToolResponse({
+    success: false,
+    message: error instanceof Error ? error.message : "Unknown error occurred",
+  }, true);
 
 server.tool("list_spaces",
   "Fetches all workspaces that the currently authenticated user has permission to access.",
@@ -130,28 +136,32 @@ server.tool("search_nodes",
 );
 
 server.tool("list_records",
-  "Read the records from a specified datasheet with support for pagination, field filtering, and sorting options.",
+  "Read records from a datasheet with pagination, field selection, sorting, view and formula filtering. Each record includes its recordId, which update_records and delete_records need.",
   {
-    node_id: z.string().describe('The ID of the datasheet to fetch records from.'),
+    node_id: z.string().describe('The ID of the datasheet (dst...) to fetch records from.'),
     sort: z.array(z.object({
       field: z.string().describe("field name"),
       order: z.enum(["asc", "desc"]).describe("Sorting order, must be 'asc' or 'desc'"),
     })).optional().describe("Sort the returned records."),
-    pageNum: z.number().default(1).optional().describe("Specifies the page number of the page, which is used in conjunction with the pageSize parameter."),
-    pageSize: z.number().min(1).max(1000).default(20).optional().describe("How many records are returned per page."),
-    fields: z.string().optional().describe("The returned record results are limited to the specified fields by name. Multiple fields should be separated by commas without spaces (e.g. 'field1,field2,field3')."),
-    viewId: z.string().optional().describe("When the viewId is explicitly specified, all records in the specified view will be returned in turn according to the sorting in the specified view."),
-    filterByFormula: z.string().optional().describe("Filter the records by a formula. The formula should be in the format accepted by AITable, this is useful for filtering records based on specific criteria. e.g. '{field1}=\"value1\"' or 'AND({field1}=\"value1\", {field2}=\"value2\")'."),
+    pageNum: z.number().int().min(1).optional().describe("Page number (default 1), used with pageSize."),
+    pageSize: z.number().int().min(1).max(1000).optional().describe("Records per page (default 100, max 1000)."),
+    maxRecords: z.number().int().min(1).optional().describe("Maximum total number of records to return."),
+    fields: z.string().optional().describe("Comma-separated field names to return, no spaces (e.g. 'Task,Status,Due Date')."),
+    viewId: z.string().optional().describe("Return records from this view (viw...), in the view's own filter and order. Use list_views to find view IDs."),
+    recordIds: z.array(z.string()).max(1000).optional().describe("Return only these records (rec...)."),
+    filterByFormula: z.string().optional().describe("Filter with an AITable formula, e.g. '{Status}=\"Open\"' or 'AND({Status}!=\"Done\", {Client}=\"Candex\")'."),
+    cellFormat: z.enum(["string", "json"]).optional().describe("'string' (default) returns every cell as display text; 'json' returns raw values such as linked record IDs, option arrays and timestamps."),
   },
-  async ({ node_id, sort, pageNum, pageSize, fields, viewId }) => {
+  async ({ node_id, sort, pageNum, pageSize, maxRecords, fields, viewId, recordIds, filterByFormula, cellFormat }) => {
     try {
       if (!node_id) {
         throw new Error("datasheet ID is required.");
       }
 
       const queryStr = aitableService.buildQueryString({
-        sort, pageNum, pageSize, fields, viewId,
-        cellFormat: "string",
+        sort, pageNum, pageSize, maxRecords, fields, viewId, filterByFormula,
+        recordIds: recordIds && recordIds.length > 0 ? recordIds.join(",") : undefined,
+        cellFormat: cellFormat ?? "string",
         fieldKey: "name",
       });
       const endpoint = `/v1/datasheets/${node_id}/records${queryStr}`;
@@ -170,11 +180,28 @@ server.tool("list_records",
       });
     }
     catch (error) {
-      console.error("Error in get_records:", error);
-      return formatToolResponse({
-        success: false,
-        message: error instanceof Error ? error.message : "Unknown error occurred"
-      }, true);
+      console.error("Error in list_records:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+server.tool("list_views",
+  "List the views (viw...) of a datasheet, e.g. 'Open tasks' or 'This week'. Pass a view ID to list_records to read records the way that view filters and sorts them.",
+  {
+    node_id: z.string().describe('The ID of the datasheet (dst...).'),
+  },
+  async ({ node_id }) => {
+    try {
+      const result = await aitableService.getDatasheetViews(node_id);
+      if (!result.success) {
+        throw new Error(result.message || "Failed to list views");
+      }
+      return formatToolResponse({ success: true, data: result.data.views });
+    }
+    catch (error) {
+      console.error("Error in list_views:", error);
+      return errorResponse(error);
     }
   }
 );
@@ -212,74 +239,212 @@ server.tool("get_fields_schema",
   }
 );
 
+const attachmentSchema = z.object({
+  token: z.string(),
+  name: z.string(),
+  size: z.number(),
+  mimeType: z.string(),
+  height: z.number().optional(),
+  width: z.number().optional(),
+  url: z.string(),
+});
+
+const fieldsDescription = 'Field values keyed by field name. Values must follow the schema from get_fields_schema: select fields by option name, dates as ISO 8601 (e.g. "2026-12-31"), linked records as arrays of record IDs. Use null to clear a cell. Unknown or computed fields are skipped and reported as warnings.';
+
+/** Load the field schema once and convert each record's values to cells. */
+async function prepareCells(
+  node_id: string,
+  items: { fields?: Record<string, unknown>; attachments_fields?: Record<string, unknown[]> }[],
+) {
+  const schemaResult = await aitableService.getDatasheetFieldsSchema(node_id);
+  if (!schemaResult.success) {
+    throw new Error(schemaResult.message || "Failed to fetch datasheet fields schema");
+  }
+  const fieldsSchema = schemaResult.data.fields;
+  const warnings: string[] = [];
+
+  const cellsList = items.map((item, index) => {
+    const { cells, warnings: w } = aitableService.convertFieldValuesToCellFormat(fieldsSchema, item.fields ?? {});
+    if (item.attachments_fields) {
+      for (const [name, value] of Object.entries(item.attachments_fields)) {
+        if (fieldsSchema.some((f) => f.name === name)) {
+          cells[name] = value;
+        } else {
+          w.push(`Attachment field "${name}" does not exist; skipped.`);
+        }
+      }
+    }
+    warnings.push(...w.map((msg) => (items.length > 1 ? `[item ${index + 1}] ${msg}` : msg)));
+    return cells;
+  });
+
+  return { cellsList, warnings };
+}
+
 server.tool("create_record",
-  "Create a new record in the datasheet. Extract key information from user-provided text based on a predefined Fields JSON Schema and create a new record in the datasheet as a JSON object.",
+  "Create one new record in a datasheet. Call get_fields_schema first so the values match the datasheet's fields. To create several records, use create_records.",
   {
     node_id: z.string().describe('The ID of the datasheet where the new record will be created.'),
-    fields: z.record(z.any()).describe('A JSON object containing non-Attachment type field data. Keys represent field names and values represent field values. Omit unspecified fields in the API request. The structure of field values must conform to the Fields JSON Schema provided by the "get_fields_schema" tool.'),
-    attachments_fields: z.record(z.array(z.object({
-      token: z.string(),
-      name: z.string(),
-      size: z.number(),
-      mimeType: z.string(),
-      height: z.number().optional(),
-      width: z.number().optional(),
-      url: z.string(),
-    }))).optional().describe('A JSON object containing Attachment type field data. Keys represent field names and values are arrays of attachment objects. The structure of attachment objects must conform to the Fields JSON Schema provided by the "get_fields_schema" tool. You need to use the "upload_file_via_url" tool to obtain the attachment objects.'),
+    fields: z.record(z.any()).describe(fieldsDescription),
+    attachments_fields: z.record(z.array(attachmentSchema)).optional().describe('Attachment field values keyed by field name. Get the attachment objects from upload_attachment_via_url.'),
   },
   async ({ node_id, fields, attachments_fields }) => {
     try {
-      if (!node_id) {
-        throw new Error("The datasheet ID (node_id) is required.");
+      const { cellsList, warnings } = await prepareCells(node_id, [{ fields, attachments_fields }]);
+      if (Object.keys(cellsList[0]).length === 0) {
+        throw new Error(`No writable field values were given. ${warnings.join(" ")}`);
       }
 
-      if (!fields && !attachments_fields) {
-        throw new Error("At least one of 'fields' or 'attachments_fields' must be provided.");
-      }
-
-
-      const getFieldsResult = await aitableService.getDatasheetFieldsSchema(node_id);
-
-      if (!getFieldsResult.success) {
-        throw new Error(getFieldsResult.message || "Failed to fetch datasheet fields schema");
-      }
-
-      const fieldsSchema = getFieldsResult.data.fields;
-      let cells: Record<string, any> = {};
-      if (fields !== undefined) {
-        cells = aitableService.convertFieldValuesToCellFormat(fieldsSchema, fields);
-      }
-
-      if (attachments_fields) {
-        console.error("attachments_fields", attachments_fields);
-        console.error("fieldsSchema", fieldsSchema);
-        fieldsSchema.forEach((fieldschema) => {
-          const fieldValue = attachments_fields[fieldschema.name];
-          if (fieldValue !== undefined) {
-            cells[fieldschema.name] = fieldValue;
-          }
-        });
-      }
-
-      const createRecordResult = await aitableService.createDatasheetRecord(node_id, cells);
-
-      if (!createRecordResult.success) {
-        throw new Error(createRecordResult.message || "Failed to create record");
+      const result = await aitableService.createDatasheetRecord(node_id, cellsList[0]);
+      if (!result.success) {
+        throw new Error(result.message || "Failed to create record");
       }
 
       return formatToolResponse({
         success: true,
-        data: {
-          records: createRecordResult.data.records,
-        },
+        data: { records: result.data.records },
+        ...(warnings.length > 0 ? { warnings } : {}),
       });
     }
     catch (error) {
       console.error("Error in create_record:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+server.tool("create_records",
+  "Create several records in one datasheet (up to 100 per call; sent to AITable in batches of 10). Call get_fields_schema first.",
+  {
+    node_id: z.string().describe('The ID of the datasheet.'),
+    records: z.array(z.object({
+      fields: z.record(z.any()).describe(fieldsDescription),
+      attachments_fields: z.record(z.array(attachmentSchema)).optional(),
+    })).min(1).max(100).describe('The records to create.'),
+  },
+  async ({ node_id, records }) => {
+    try {
+      const { cellsList, warnings } = await prepareCells(node_id, records);
+      const created = await aitableService.createDatasheetRecords(node_id, cellsList);
       return formatToolResponse({
-        success: false,
-        message: error instanceof Error ? error.message : "Unknown error occurred"
-      }, true);
+        success: true,
+        data: { created: created.length, records: created },
+        ...(warnings.length > 0 ? { warnings } : {}),
+      });
+    }
+    catch (error) {
+      console.error("Error in create_records:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+server.tool("update_records",
+  "Update existing records: only the fields you pass change, all other fields stay as they are. Use it to change status, due dates, assignees, notes and so on. Up to 100 records per call (sent in batches of 10). Get record IDs from list_records.",
+  {
+    node_id: z.string().describe('The ID of the datasheet.'),
+    records: z.array(z.object({
+      recordId: z.string().describe('The record ID (rec...).'),
+      fields: z.record(z.any()).describe(fieldsDescription),
+      attachments_fields: z.record(z.array(attachmentSchema)).optional().describe('Attachment fields to set. This replaces the field\'s current attachments.'),
+    })).min(1).max(100).describe('The records to update.'),
+  },
+  async ({ node_id, records }) => {
+    try {
+      const { cellsList, warnings } = await prepareCells(node_id, records);
+      const updates = records
+        .map((r, i) => ({ recordId: r.recordId, fields: cellsList[i] }))
+        .filter((u) => Object.keys(u.fields).length > 0);
+
+      if (updates.length === 0) {
+        throw new Error(`No writable field values were given. ${warnings.join(" ")}`);
+      }
+
+      const updated = await aitableService.updateDatasheetRecords(node_id, updates);
+      return formatToolResponse({
+        success: true,
+        data: { updated: updated.length, records: updated },
+        ...(warnings.length > 0 ? { warnings } : {}),
+      });
+    }
+    catch (error) {
+      console.error("Error in update_records:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+server.tool("delete_records",
+  "Delete records from a datasheet by record ID (up to 100 per call). Destructive: confirm with the user first, and prefer updating a status field (e.g. to 'Cancelled' or 'Archived') when the history should be kept.",
+  {
+    node_id: z.string().describe('The ID of the datasheet.'),
+    record_ids: z.array(z.string()).min(1).max(100).describe('The record IDs (rec...) to delete.'),
+  },
+  async ({ node_id, record_ids }) => {
+    try {
+      const deleted = await aitableService.deleteDatasheetRecords(node_id, record_ids);
+      return formatToolResponse({ success: true, data: { deleted: deleted.length, recordIds: deleted } });
+    }
+    catch (error) {
+      console.error("Error in delete_records:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+const fieldDefinition = z.object({
+  type: z.string().describe('Field type, e.g. "SingleText", "Text", "SingleSelect", "MultiSelect", "Number", "Currency", "Percent", "DateTime", "Checkbox", "Rating", "URL", "Email", "Phone", "Member", "OneWayLink", "TwoWayLink", "Attachment".'),
+  name: z.string().describe('Field name.'),
+  property: z.record(z.any()).optional().describe('Type-specific settings, e.g. {"options":[{"name":"Open"},{"name":"Done"}]} for selects, {"dateFormat":"YYYY-MM-DD","includeTime":false} for DateTime, {"foreignDatasheetId":"dst..."} for links, {"precision":0,"symbol":"Rp"} for Currency.'),
+});
+
+server.tool("create_datasheet",
+  "Create a new datasheet (table) in a workspace, optionally with its fields. The first field becomes the primary field. Useful for setting up trackers such as Engagements, Tasks or Deadlines.",
+  {
+    space_id: z.string().describe('The workspace ID (spc...). Use list_spaces to find it.'),
+    name: z.string().describe('Name of the new datasheet.'),
+    description: z.string().optional(),
+    folder_id: z.string().optional().describe('Folder (fod...) to create it in. Defaults to the workspace root.'),
+    fields: z.array(fieldDefinition).optional().describe('Fields to create. If omitted, AITable creates default fields.'),
+  },
+  async ({ space_id, name, description, folder_id, fields }) => {
+    try {
+      const result = await aitableService.createDatasheet(space_id, {
+        name,
+        description,
+        folderId: folder_id,
+        fields,
+      });
+      if (!result.success) {
+        throw new Error(result.message || "Failed to create datasheet");
+      }
+      return formatToolResponse({ success: true, data: { node_id: result.data.id, ...result.data } });
+    }
+    catch (error) {
+      console.error("Error in create_datasheet:", error);
+      return errorResponse(error);
+    }
+  }
+);
+
+server.tool("create_field",
+  "Add a new field (column) to an existing datasheet.",
+  {
+    space_id: z.string().describe('The workspace ID (spc...) that contains the datasheet.'),
+    node_id: z.string().describe('The datasheet ID (dst...).'),
+    field: fieldDefinition,
+  },
+  async ({ space_id, node_id, field }) => {
+    try {
+      const result = await aitableService.createField(space_id, node_id, field);
+      if (!result.success) {
+        throw new Error(result.message || "Failed to create field");
+      }
+      return formatToolResponse({ success: true, data: result.data });
+    }
+    catch (error) {
+      console.error("Error in create_field:", error);
+      return errorResponse(error);
     }
   }
 );
@@ -326,7 +491,7 @@ server.tool("upload_attachment_via_url",
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Bika MCP Server running on stdio");
+  console.error("AITable MCP Server running on stdio");
 }
 
 main().catch((error) => {

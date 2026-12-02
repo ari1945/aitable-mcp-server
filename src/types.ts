@@ -71,6 +71,12 @@ export type FieldSchemaVO = {
   isPrimary?: boolean,
 }
 
+export type ViewVO = {
+  id: string,
+  name: string,
+  type: string,
+}
+
 export type SelectFieldOptionVO = {
   id: string,
   name: string,

@@ -6,7 +6,29 @@ import type {
   RecordVO,
   ResponseVO,
   SelectFieldOptionVO,
+  ViewVO,
 } from "./types.js";
+
+/** AITable API limit: create / update / delete accept at most 10 records per request. */
+export const MAX_RECORDS_PER_REQUEST = 10;
+
+/** Field types whose values are computed by AITable and cannot be written. */
+const READ_ONLY_FIELD_TYPES = new Set([
+  "Formula",
+  "LookUp",
+  "AutoNumber",
+  "CreatedTime",
+  "LastModifiedTime",
+  "CreatedBy",
+  "LastModifiedBy",
+  "Button",
+]);
+
+export type CellConversionResult = {
+  cells: Record<string, unknown>;
+  /** Human-readable notes about values that were dropped or could not be matched. */
+  warnings: string[];
+};
 
 export class AitableService {
   private readonly apiKey: string;
@@ -21,7 +43,8 @@ export class AitableService {
     fetch: typeof nodeFetch = nodeFetch
   ) {
     if (!apiKey) {
-      console.log("Please set the AITABLE_API_KEY environment variable.");
+      // stdout is reserved for the MCP protocol; diagnostics must go to stderr.
+      console.error("Please set the AITABLE_API_KEY environment variable.");
     }
 
     this.apiKey = apiKey;
@@ -43,23 +66,23 @@ export class AitableService {
       },
     });
 
-    const responseJson = (await response.json()) as ResponseVO<T>;
+    const rawText = await response.text();
+    let responseJson: ResponseVO<T>;
+    try {
+      responseJson = JSON.parse(rawText) as ResponseVO<T>;
+    } catch {
+      throw new Error(
+        `AITable API returned a non-JSON response (HTTP ${response.status}): ${rawText.slice(0, 300)}`
+      );
+    }
 
     if (!response.ok) {
       throw new Error(
-        `AITable API Error: ${response.statusText}. Response: ${responseJson.message}`
+        `AITable API Error (HTTP ${response.status} ${response.statusText}): ${responseJson.message ?? rawText.slice(0, 300)}`
       );
     }
 
-    try {
-      return responseJson;
-    } catch (error) {
-      throw new Error(
-        `Failed to parse API response: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
-    }
+    return responseJson;
   }
 
   /**
@@ -72,7 +95,6 @@ export class AitableService {
     params: Record<string, any>,
     requiredParams: string[] = []
   ): string {
-    // Validate required parameters
     for (const param of requiredParams) {
       if (
         params[param] === undefined ||
@@ -83,14 +105,12 @@ export class AitableService {
       }
     }
 
-    // Build query parameters
     const queryParams: string[] = [];
 
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null) continue;
 
       if (Array.isArray(value)) {
-        // Handle array parameters (like sort)
         if (value.length > 0) {
           const arrayStr = JSON.stringify(value);
           queryParams.push(
@@ -98,13 +118,11 @@ export class AitableService {
           );
         }
       } else if (typeof value === "object") {
-        // Handle object parameters
         const objStr = JSON.stringify(value);
         queryParams.push(
           `${encodeURIComponent(key)}=${encodeURIComponent(objStr)}`
         );
       } else if (value !== "") {
-        // Handle primitive parameters
         queryParams.push(
           `${encodeURIComponent(key)}=${encodeURIComponent(value.toString())}`
         );
@@ -121,9 +139,7 @@ export class AitableService {
    * Although all fields must be required (and the model will return a value for each parameter), it is possible to emulate an optional parameter by using a union type with `null`.
    */
   private _getKeywordByFieldType(field: FieldSchemaVO): object | null {
-    if (
-      ["Text", "SingleText", "Email ", "URL", "Phone"].includes(field.type)
-    ) {
+    if (["Text", "SingleText", "Email", "URL", "Phone"].includes(field.type)) {
       return { type: "string" };
     }
 
@@ -136,7 +152,6 @@ export class AitableService {
     }
 
     if (field.type === "Rating") {
-      // openAI does not support `max` property in JSON schema, so we will just use description for providing the range
       const description =
         field.property && "max" in field.property
           ? `Rating from 0 to ${field.property.max}. if over ${field.property.max}, reduce to ${field.property.max}`
@@ -148,7 +163,7 @@ export class AitableService {
       return {
         type: "string",
         description:
-          "ISO 8601 date-time format, with UTC timezone. Example: 2022-01-01T12:00:00Z",
+          "Date or date-time in ISO 8601 format, e.g. 2026-12-31 or 2026-12-31T09:00:00+07:00. Converted to a millisecond timestamp before writing.",
       };
     }
 
@@ -160,7 +175,7 @@ export class AitableService {
         ),
         description:
           "Single selection from the provided options. If no options are available, return a null value.",
-      }
+      };
     }
 
     if (field.type === "MultiSelect") {
@@ -179,6 +194,22 @@ export class AitableService {
       }
     }
 
+    if (field.type === "OneWayLink" || field.type === "TwoWayLink") {
+      return {
+        type: "array",
+        items: { type: "string" },
+        description: `Record IDs (rec...) of linked records${field.property?.foreignDatasheetId ? ` in datasheet ${field.property.foreignDatasheetId}` : ""}. Use list_records on that datasheet to find them.`,
+      };
+    }
+
+    if (field.type === "Member") {
+      return {
+        type: "array",
+        items: { type: "string" },
+        description: "Unit IDs of space members. Passed to AITable unchanged.",
+      };
+    }
+
     if (field.type === "Attachment") {
       return {
         type: "array",
@@ -192,91 +223,146 @@ export class AitableService {
             height: { type: "number", nullable: true },
             width: { type: "number", nullable: true },
           },
-        }
+        },
       };
     }
 
-    // TODO: Add support for MEMBER field
-
-    return null; // Return null if the field type is not supported
+    return null; // Field type not supported for writing
   }
 
+  /**
+   * Convert one user-supplied value to the cell format the AITable write API expects.
+   * Returns `undefined` when the value cannot be written (the caller records a warning).
+   * Returns `null` to explicitly clear a cell.
+   */
   private _getCellValueByFieldType(
     field: FieldSchemaVO,
-    fieldValue: unknown
+    fieldValue: unknown,
+    warnings: string[]
   ): unknown {
-    if (field.type === "Text" || 
-      field.type === "SingleText" || 
-      field.type === "Email" || 
-      field.type === "URL" || 
-      field.type === "Phone" ||
-      field.type === "SingleSelect"
-    ) {
-      return String(fieldValue);
+    // Explicit null clears the cell, for any writable type.
+    if (fieldValue === null) {
+      return null;
     }
 
-    if (field.type === "Checkbox") {
-      return Boolean(fieldValue);
-    }
+    switch (field.type) {
+      case "Text":
+      case "SingleText":
+      case "Email":
+      case "URL":
+      case "Phone":
+        return String(fieldValue);
 
-    if (["Number", "Currency", "Percent", "Rating"].includes(field.type)) {
-      return Number(fieldValue);
-    }
-
-    if (field.type === "DateTime" && typeof fieldValue === "string") {
-      return fieldValue !== "" ? new Date(String(fieldValue)).toISOString() : null;
-    }
-
-    if (field.type === "MultiSelect") {
-      if (Array.isArray(fieldValue)) {
-        const validOptionIds = fieldValue
-          .map((optionName: string) => {
-            const option = (field.property?.options as SelectFieldOptionVO[])?.find(
-              (option: SelectFieldOptionVO) => option.name === optionName
-            );
-            return option ? option.id : null;
-          })
-          .filter((id): id is string => id !== null);
-          
-          return validOptionIds;
-      } else if (typeof fieldValue === "string") {
-        const option = (field.property?.options as SelectFieldOptionVO[])?.find(
-          (option: SelectFieldOptionVO) => option.name === fieldValue
-        );
-        return option ? [option.id] : [];
+      case "SingleSelect": {
+        const name = String(fieldValue);
+        const options = (field.property?.options as SelectFieldOptionVO[] | undefined) ?? [];
+        if (options.length > 0 && !options.some((o) => o.name === name)) {
+          warnings.push(
+            `Field "${field.name}": option "${name}" does not exist (valid: ${options.map((o) => o.name).join(", ")}). AITable may reject it or create a new option.`
+          );
+        }
+        return name;
       }
-    }
 
-    return null; // Return null for unsupported field types
+      case "MultiSelect": {
+        const names = Array.isArray(fieldValue)
+          ? fieldValue.map(String)
+          : [String(fieldValue)];
+        const options = (field.property?.options as SelectFieldOptionVO[] | undefined) ?? [];
+        if (options.length > 0) {
+          const unknown = names.filter((n) => !options.some((o) => o.name === n));
+          if (unknown.length > 0) {
+            warnings.push(
+              `Field "${field.name}": unknown option(s) ${unknown.map((n) => `"${n}"`).join(", ")} (valid: ${options.map((o) => o.name).join(", ")}).`
+            );
+          }
+        }
+        // The record API writes select options by name, not by option id.
+        return names;
+      }
+
+      case "Checkbox":
+        if (typeof fieldValue === "string") {
+          return ["true", "1", "yes", "ya"].includes(fieldValue.trim().toLowerCase());
+        }
+        return Boolean(fieldValue);
+
+      case "Number":
+      case "Currency":
+      case "Percent":
+      case "Rating": {
+        const n = Number(fieldValue);
+        if (Number.isNaN(n)) {
+          warnings.push(`Field "${field.name}": "${String(fieldValue)}" is not a number; skipped.`);
+          return undefined;
+        }
+        return n;
+      }
+
+      case "DateTime": {
+        if (typeof fieldValue === "number") {
+          return fieldValue;
+        }
+        const s = String(fieldValue).trim();
+        if (s === "") {
+          return null;
+        }
+        const ts = new Date(s).getTime();
+        if (Number.isNaN(ts)) {
+          warnings.push(`Field "${field.name}": "${s}" is not a valid date; skipped.`);
+          return undefined;
+        }
+        return ts;
+      }
+
+      case "OneWayLink":
+      case "TwoWayLink":
+      case "Member":
+        return Array.isArray(fieldValue) ? fieldValue.map(String) : [String(fieldValue)];
+
+      case "Attachment":
+        return fieldValue;
+
+      default:
+        if (READ_ONLY_FIELD_TYPES.has(field.type)) {
+          warnings.push(`Field "${field.name}" is a computed ${field.type} field and cannot be written; skipped.`);
+        } else {
+          warnings.push(`Field "${field.name}" has unsupported type ${field.type}; skipped.`);
+        }
+        return undefined;
+    }
   }
 
+  /**
+   * Convert `{fieldName: value}` into cells for the write API.
+   * Unknown field names and unwritable values are reported in `warnings` instead of failing silently.
+   */
   public convertFieldValuesToCellFormat(
     fieldsSchema: FieldSchemaVO[],
     fieldValues: Record<string, unknown>
-  ): Record<string, unknown> {
+  ): CellConversionResult {
     const cells: Record<string, unknown> = {};
+    const warnings: string[] = [];
+    const byName = new Map(fieldsSchema.map((f) => [f.name, f]));
 
-    fieldsSchema.forEach((fieldschema) => {
-      const fieldValue = fieldValues[fieldschema.name];
-      if (fieldValue !== undefined) {
-        const cellValue = this._getCellValueByFieldType(
-          fieldschema,
-          fieldValue
-        );
-
-        // Only add the cell if the value is not null
-        if (cellValue !== null) {
-          cells[fieldschema.name] = cellValue;
-        }
+    for (const [name, value] of Object.entries(fieldValues)) {
+      if (value === undefined) continue;
+      const field = byName.get(name);
+      if (!field) {
+        warnings.push(`Field "${name}" does not exist in this datasheet; skipped.`);
+        continue;
       }
-    });
+      const cellValue = this._getCellValueByFieldType(field, value, warnings);
+      if (cellValue !== undefined) {
+        cells[name] = cellValue;
+      }
+    }
 
-    return cells;
+    return { cells, warnings };
   }
 
   /**
    * Generate a JSON schema based on the provided fields.
-   * This schema will be sent to OpenAI to help the AI understand the expected structure of the data.
    */
   public getFieldsJSONSchema(fields: FieldSchemaVO[]): FieldFormatJSONSchema {
     const schema: {
@@ -293,8 +379,6 @@ export class AitableService {
 
     fields.forEach((field) => {
       const keywordsForField = this._getKeywordByFieldType(field);
-
-      // If the field type is not supported, we skip it
       if (keywordsForField) {
         schema.properties[field.name] = keywordsForField;
         schema.required.push(field.name);
@@ -315,7 +399,7 @@ export class AitableService {
     if (!file_url) {
       throw new Error("file_url is required.");
     }
-    const response = await this.fetch(file_url)
+    const response = await this.fetch(file_url);
 
     if (!response.ok) {
       throw new Error(
@@ -331,21 +415,18 @@ export class AitableService {
     file_url: string,
     file_name?: string,
   ): Promise<ResponseVO<attachmentVO[]>> {
-
-    // get the file name from file_url if not provided
-    if(!file_name) {
+    if (!file_name) {
       const url = new URL(file_url);
-      file_name = url.pathname.split("/").pop() ?? "file_"+new Date().getTime();
+      file_name = url.pathname.split("/").pop() || "file_" + new Date().getTime();
     }
 
-    // Fetch the file from the provided URL
     const fileBlob = await this._fetchFileViaURL(file_url);
     const formData = new FormData();
     formData.append("file", fileBlob, file_name);
 
     const endpoint = `/v1/datasheets/${node_id}/attachments`;
 
-    const response =  await this.fetch(`${this.baseUrl}${endpoint}`, {
+    const response = await this.fetch(`${this.baseUrl}${endpoint}`, {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
       },
@@ -366,36 +447,126 @@ export class AitableService {
 
   public async getDatasheetFieldsSchema(
     node_id: string
-  ): Promise<ResponseVO<{fields: FieldSchemaVO[]}>> {
+  ): Promise<ResponseVO<{ fields: FieldSchemaVO[] }>> {
     if (!node_id) {
       throw new Error("The datasheet ID (node_id) is required.");
     }
 
-    const endpoint = `/v1/datasheets/${node_id}/fields`;
-
-    return this.fetchFromAPI(endpoint, {
+    return this.fetchFromAPI(`/v1/datasheets/${node_id}/fields`, {
       method: "GET",
     });
+  }
+
+  private _chunk<T>(items: T[], size = MAX_RECORDS_PER_REQUEST): T[][] {
+    const chunks: T[][] = [];
+    for (let i = 0; i < items.length; i += size) {
+      chunks.push(items.slice(i, i + size));
+    }
+    return chunks;
   }
 
   public async createDatasheetRecord(
     node_id: string,
     cells: Record<string, unknown>
-  ): Promise<ResponseVO<{records: RecordVO[]}>> {
-
-    const endpoint = `/v1/datasheets/${node_id}/records`;
-
-    console.error('Creating record with cells:', cells);
-
-    return this.fetchFromAPI(endpoint, {
+  ): Promise<ResponseVO<{ records: RecordVO[] }>> {
+    return this.fetchFromAPI(`/v1/datasheets/${node_id}/records`, {
       method: "POST",
-      body: JSON.stringify({
-        records:[
-          {
-            fields: cells,
-          }
-        ]
-      }),
+      body: JSON.stringify({ records: [{ fields: cells }] }),
+    });
+  }
+
+  /** Create many records, split into batches of 10. Stops at the first failing batch. */
+  public async createDatasheetRecords(
+    node_id: string,
+    cellsList: Record<string, unknown>[]
+  ): Promise<RecordVO[]> {
+    const created: RecordVO[] = [];
+    for (const batch of this._chunk(cellsList)) {
+      const result: ResponseVO<{ records: RecordVO[] }> = await this.fetchFromAPI(
+        `/v1/datasheets/${node_id}/records`,
+        {
+          method: "POST",
+          body: JSON.stringify({ records: batch.map((fields) => ({ fields })) }),
+        }
+      );
+      if (!result.success) {
+        throw new Error(
+          `Failed after creating ${created.length} record(s): ${result.message || "unknown error"}`
+        );
+      }
+      created.push(...result.data.records);
+    }
+    return created;
+  }
+
+  /** PATCH records (only the given fields change), split into batches of 10. */
+  public async updateDatasheetRecords(
+    node_id: string,
+    updates: { recordId: string; fields: Record<string, unknown> }[]
+  ): Promise<RecordVO[]> {
+    const updated: RecordVO[] = [];
+    for (const batch of this._chunk(updates)) {
+      const result: ResponseVO<{ records: RecordVO[] }> = await this.fetchFromAPI(
+        `/v1/datasheets/${node_id}/records`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ records: batch }),
+        }
+      );
+      if (!result.success) {
+        throw new Error(
+          `Failed after updating ${updated.length} record(s): ${result.message || "unknown error"}`
+        );
+      }
+      updated.push(...result.data.records);
+    }
+    return updated;
+  }
+
+  /** Delete records by ID, split into batches of 10. Returns the IDs actually deleted. */
+  public async deleteDatasheetRecords(
+    node_id: string,
+    recordIds: string[]
+  ): Promise<string[]> {
+    const deleted: string[] = [];
+    for (const batch of this._chunk(recordIds)) {
+      const qs = `?recordIds=${batch.map(encodeURIComponent).join(",")}`;
+      const result: ResponseVO<unknown> = await this.fetchFromAPI(
+        `/v1/datasheets/${node_id}/records${qs}`,
+        { method: "DELETE" }
+      );
+      if (!result.success) {
+        throw new Error(
+          `Failed after deleting ${deleted.length} record(s): ${result.message || "unknown error"}`
+        );
+      }
+      deleted.push(...batch);
+    }
+    return deleted;
+  }
+
+  public async getDatasheetViews(node_id: string): Promise<ResponseVO<{ views: ViewVO[] }>> {
+    return this.fetchFromAPI(`/v1/datasheets/${node_id}/views`, { method: "GET" });
+  }
+
+  public async createDatasheet(
+    space_id: string,
+    body: { name: string; description?: string; folderId?: string; preNodeId?: string; fields?: unknown[] }
+  ): Promise<ResponseVO<{ id: string; createdAt: number; fields: { id: string; name: string }[] }>> {
+    return this.fetchFromAPI(`/v1/spaces/${space_id}/datasheets`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  public async createField(
+    space_id: string,
+    node_id: string,
+    body: { type: string; name: string; property?: unknown }
+  ): Promise<ResponseVO<{ id: string; name: string }>> {
+    return this.fetchFromAPI(`/v1/spaces/${space_id}/datasheets/${node_id}/fields`, {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   }
 }
