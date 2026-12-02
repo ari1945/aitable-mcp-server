@@ -545,6 +545,14 @@ export class AitableService {
     return deleted;
   }
 
+  /** AITable rejects a SingleText field without a property object (verified against the live API). */
+  private _withDefaultFieldProperty<T extends { type: string; property?: unknown }>(field: T): T {
+    if (field.type === "SingleText" && field.property === undefined) {
+      return { ...field, property: { defaultValue: "" } };
+    }
+    return field;
+  }
+
   public async getDatasheetViews(node_id: string): Promise<ResponseVO<{ views: ViewVO[] }>> {
     return this.fetchFromAPI(`/v1/datasheets/${node_id}/views`, { method: "GET" });
   }
@@ -553,9 +561,10 @@ export class AitableService {
     space_id: string,
     body: { name: string; description?: string; folderId?: string; preNodeId?: string; fields?: unknown[] }
   ): Promise<ResponseVO<{ id: string; createdAt: number; fields: { id: string; name: string }[] }>> {
+    const fields = body.fields?.map((f) => this._withDefaultFieldProperty(f as { type: string; name: string; property?: unknown }));
     return this.fetchFromAPI(`/v1/spaces/${space_id}/datasheets`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, fields }),
     });
   }
 
@@ -566,7 +575,7 @@ export class AitableService {
   ): Promise<ResponseVO<{ id: string; name: string }>> {
     return this.fetchFromAPI(`/v1/spaces/${space_id}/datasheets/${node_id}/fields`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify(this._withDefaultFieldProperty(body)),
     });
   }
 }
