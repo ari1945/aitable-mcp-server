@@ -1,0 +1,61 @@
+{
+  "manifest_version": "0.2",
+  "name": "aitable-mcp-server",
+  "display_name": "AITable",
+  "version": "1.1.0",
+  "description": "Read and write AITable.ai datasheets: list, create, update and delete records, read views, create datasheets and fields.",
+  "author": {
+    "name": "ari1945 (fork of AITable.ai aitable-mcp-server)"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ari1945/aitable-mcp-server"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "dist/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/dist/index.js"],
+      "env": {
+        "AITABLE_API_KEY": "${user_config.api_key}",
+        "AITABLE_BASE_URL": "${user_config.base_url}"
+      }
+    }
+  },
+  "user_config": {
+    "api_key": {
+      "type": "string",
+      "title": "AITable API token",
+      "description": "Personal API token from aitable.ai > User Center > Developer.",
+      "sensitive": true,
+      "required": true
+    },
+    "base_url": {
+      "type": "string",
+      "title": "API base URL",
+      "description": "Leave as is for aitable.ai. Change only for a self-hosted APITable.",
+      "default": "https://aitable.ai/fusion",
+      "required": false
+    }
+  },
+  "tools": [
+    { "name": "list_spaces", "description": "List accessible workspaces." },
+    { "name": "search_nodes", "description": "Find datasheets, folders and other nodes." },
+    { "name": "list_records", "description": "Read records with filters, views, sorting and paging." },
+    { "name": "list_views", "description": "List the views of a datasheet." },
+    { "name": "get_fields_schema", "description": "Get a datasheet's field schema." },
+    { "name": "create_record", "description": "Create one record." },
+    { "name": "create_records", "description": "Create several records." },
+    { "name": "update_records", "description": "Update fields of existing records." },
+    { "name": "delete_records", "description": "Delete records." },
+    { "name": "create_datasheet", "description": "Create a datasheet with fields." },
+    { "name": "create_field", "description": "Add a field to a datasheet." },
+    { "name": "upload_attachment_via_url", "description": "Upload a file from a URL as an attachment." }
+  ],
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

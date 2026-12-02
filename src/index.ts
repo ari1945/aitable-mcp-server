@@ -26,7 +26,7 @@ const server = new McpServer({
 });
 
 const apitableApiKey = process.env.AITABLE_API_KEY ?? '';
-const apitableBaseUrl = process.env.AITABLE_BASE_URL ?? "https://aitable.ai/fusion";
+const apitableBaseUrl = (process.env.AITABLE_BASE_URL || "https://aitable.ai/fusion").replace(/\/+$/, "");
 
 const aitableService = new AitableService(apitableApiKey, apitableBaseUrl);
 
